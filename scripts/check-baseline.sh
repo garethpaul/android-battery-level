@@ -103,6 +103,49 @@ if [ "$(grep -Fc '$(ROOT)scripts/test-battery-host.sh' "$ROOT_DIR/Makefile")" -n
   exit 1
 fi
 
+# A substring count above proves the path is mentioned, not that make executes it:
+# an '@echo ' prefix keeps every count at 1 while running nothing. Pin each
+# invocation as a complete, unprefixed recipe line.
+make_recipe_tab=$(printf '\t')
+for make_invocation_contract in \
+  "${make_recipe_tab}\$(ROOT)scripts/check-baseline.sh" \
+  "${make_recipe_tab}\$(ROOT)scripts/test-battery-host.sh" \
+  "${make_recipe_tab}\$(ROOT)scripts/test-battery-mutations.sh" \
+  "${make_recipe_tab}\$(ROOT)scripts/test-battery-mutation-gate.sh"; do
+  if [ "$(grep -Fxc "$make_invocation_contract" "$ROOT_DIR/Makefile")" -ne 1 ]; then
+    printf '%s\n' "Makefile must invoke the gate unprefixed on its own recipe line: ${make_invocation_contract#"$make_recipe_tab"}" >&2
+    exit 1
+  fi
+done
+
+# Whole-line uniqueness above still only proves the line exists somewhere: moving
+# it to a target nothing calls keeps every count at 1. Pin each gate to the
+# recipe of the target that must run it.
+if ! awk '
+  /^test:/ { in_test = 1; next }
+  in_test && /^\t/ { n++; line[n] = $0; next }
+  in_test && NF { in_test = 0 }
+  END {
+    exit !(n >= 3 &&
+      line[1] == "\t$(ROOT)scripts/test-battery-host.sh" &&
+      line[2] == "\t$(ROOT)scripts/test-battery-mutations.sh" &&
+      line[3] == "\t$(ROOT)scripts/test-battery-mutation-gate.sh")
+  }
+' "$ROOT_DIR/Makefile"; then
+  printf '%s\n' "Makefile test target must run the host, mutation, and mutation-gate runners as its first three recipe lines." >&2
+  exit 1
+fi
+
+if ! awk '
+  /^lint:/ { in_lint = 1; next }
+  in_lint && /^\t/ { n++; line[n] = $0; next }
+  in_lint && NF { in_lint = 0 }
+  END { exit !(n >= 1 && line[1] == "\t$(ROOT)scripts/check-baseline.sh") }
+' "$ROOT_DIR/Makefile"; then
+  printf '%s\n' "Makefile lint target must run the baseline checker as its first recipe line." >&2
+  exit 1
+fi
+
 if ! sh -n "$MUTATION_TEST" || \
    ! grep -Fq 'if "$ROOT_DIR/scripts/test-battery-host.sh" >"$preflight_log" 2>&1; then' "$MUTATION_TEST" || \
    ! grep -Fq "Battery host tests must pass before mutation testing." "$MUTATION_TEST"; then
@@ -128,6 +171,70 @@ for mutation_runner_contract in \
   'Mutation infrastructure failed: $name (status $mutation_status)'; do
   if ! grep -Fq "$mutation_runner_contract" "$MUTATION_TEST"; then
     printf '%s\n' "Battery mutation gate must distinguish assertion failures from infrastructure failures." >&2
+    exit 1
+  fi
+done
+
+# The mutation names above are matched as substrings, so a commented-out call
+# still satisfies them while the mutation never runs and the suite keeps
+# reporting "15 rejected". Require each mutation as an anchored, executable
+# call, and tie the executed count to the reported count.
+for mutation_entry_contract in \
+  current-unit \
+  current-range \
+  label-format \
+  label-space \
+  label-combining-mark \
+  label-mongolian-variation \
+  label-variation \
+  label-supplementary-variation \
+  label-codepoint \
+  label-codepoint-length \
+  label-visible \
+  voltage-range \
+  temperature-range \
+  percentage-clamp \
+  receiver-null-intent; do
+  if [ "$(grep -c "^run_mutation $mutation_entry_contract " "$MUTATION_TEST")" -ne 1 ]; then
+    printf '%s\n' "Battery mutation suite must execute mutation: $mutation_entry_contract" >&2
+    exit 1
+  fi
+done
+
+if [ "$(grep -c '^run_mutation ' "$MUTATION_TEST")" -ne 15 ]; then
+  printf '%s\n' "Battery mutation suite must execute the 15 mutations it reports rejecting." >&2
+  exit 1
+fi
+
+# The host runner's compile line is pinned above, but its exec line was covered
+# only by the substring 'garethpaul.com.chargeme.BatteryHostTest', which the
+# grep of the java log also satisfies -- deleting the exec left the pin green.
+# Pin the compile and the exec as two separate whole lines.
+for host_runner_exec_contract in \
+  'if javac -source 7 -target 7 -encoding UTF-8 -d "$BUILD_DIR/classes" \' \
+  'if java -cp "$BUILD_DIR/classes" garethpaul.com.chargeme.BatteryHostTest >"$JAVA_LOG" 2>&1; then'; do
+  if ! grep -Fxq "$host_runner_exec_contract" "$HOST_TEST"; then
+    printf '%s\n' "Battery host runner must keep executing its test: $host_runner_exec_contract" >&2
+    exit 1
+  fi
+done
+
+# The mutation-gate runner was existence-checked only: replacing it with
+# 'exit 0' left the baseline green. Pin the regressions it must execute.
+if ! sh -n "$MUTATION_GATE_TEST"; then
+  printf '%s\n' "Battery mutation gate runner must remain valid shell." >&2
+  exit 1
+fi
+for mutation_gate_contract in \
+  '  if PATH="$WORK_DIR/$tool/bin:$PATH" "$ROOT_DIR/scripts/test-battery-mutations.sh" >"$log" 2>&1; then' \
+  '  if PATH="$wrapper_dir:$PATH" "$ROOT_DIR/scripts/test-battery-mutations.sh" >"$log" 2>&1; then' \
+  '  if "$probe_root/scripts/check-baseline.sh" >"$log" 2>&1; then' \
+  'assert_preflight_failure_fails_closed || failures=$((failures + 1))' \
+  'assert_late_tool_failure_is_not_a_killed_mutation javac || failures=$((failures + 1))' \
+  'assert_late_tool_failure_is_not_a_killed_mutation java || failures=$((failures + 1))' \
+  'assert_commented_preflight_decoy_is_rejected || failures=$((failures + 1))'; do
+  if ! grep -Fxq "$mutation_gate_contract" "$MUTATION_GATE_TEST"; then
+    printf '%s\n' "Battery mutation gate runner must keep regression: $mutation_gate_contract" >&2
     exit 1
   fi
 done
